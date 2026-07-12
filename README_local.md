@@ -8,8 +8,9 @@ model download. No API keys, no accounts, no rate limits.
 | Task | Model | Size | Cost |
 |---|---|---|---|
 | Scene description / read text | SmolVLM-256M-Instruct | ~500MB | Free, open-source (Apache 2.0) |
-| Speech-to-text | faster-whisper `tiny.en` | ~75MB | Free, open-source |
+| Speech recognition (fixed commands) | Vosk `small-en-us-0.15` | ~40MB | Free, open-source (Apache 2.0) |
 | Text-to-speech | Piper (`en_US-lessac-medium` voice) | ~60MB | Free, open-source (GPL-3.0) |
+| Face recognition | OpenCV YuNet + SFace | ~37MB | Free, open-source (Apache 2.0) |
 
 Total download: roughly 1-1.5GB the first time (mostly PyTorch itself, not
 the models). After that, zero internet dependency.
@@ -27,15 +28,24 @@ Worth a one-line mention in your deck if a judge asks about licensing.
 ```
 pip install -r requirements_local.txt
 python -m piper.download_voices en_US-lessac-medium
+```
+
+Then download the Vosk model manually (not on pip, ~40MB):
+1. Go to https://alphacephei.com/vosk/models
+2. Download `vosk-model-small-en-us-0.15.zip`
+3. Unzip it and place the resulting `vosk-model-small-en-us-0.15` folder
+   directly in this project directory (same folder as `drishti_local.py`)
+
+```
 python drishti_local.py
 ```
 
-The voice download is a one-time step (~60MB) — after that it's cached
-locally and the whole pipeline runs with no internet at all. First run of
-the vision/STT models will also take a minute or two longer while they
-download and cache to `~/.cache/huggingface`.
+The voice/model downloads are one-time steps — after that everything is
+cached locally and the whole pipeline runs with no internet at all. First
+run of the vision model will also take a minute or two longer while it
+downloads and caches to `~/.cache/huggingface`.
 
-**No GPU required, none used.** Every model here (SmolVLM, faster-whisper,
+**No GPU required, none used.** Every model here (SmolVLM, Vosk,
 Piper) runs on CPU by design — `DEVICE = "cpu"` is set explicitly in the
 script, and `requirements_local.txt` points pip at the CPU-only PyTorch
 build so you don't accidentally download ~2GB of unused CUDA libraries. If
@@ -71,7 +81,45 @@ pip install torch==2.4.1 torchvision==0.19.1 --index-url https://download.pytorc
 hit this, but if you installed before this fix, run the two commands
 above once.
 
-## Honest expectations, given "not a powerful laptop"
+## Voice commands (Vosk, grammar-constrained) — no account needed
+
+Voice input uses Vosk, constrained to a fixed list of command phrases
+instead of general free-text transcription. This is the same idea as
+Rhino's speech-to-intent, but fully open-source (Apache 2.0) with no
+AccessKey, no console, and no student/commercial licensing restrictions —
+just download the model file and go.
+
+**How it works:** rather than transcribing anything you say and then
+guessing at keywords in the result (fragile, especially paired with a
+small VLM that can't clean up messy input), Vosk is told up front the
+exact list of phrases it's allowed to match against (a "grammar"). It
+picks whichever phrase in that list is closest to what it heard, so
+recognition is far more reliable for a small fixed command set — the
+trade-off is you can't say arbitrary open-ended things, only the trained
+phrases.
+
+**The phrase list lives directly in code** — `VOICE_COMMANDS` near the top
+of `drishti_local.py`:
+
+```python
+VOICE_COMMANDS = {
+    "describeScene": ["describe the scene", "what is in front of me", ...],
+    "describeSceneLong": ["give me a detailed description", ...],
+    "readText": ["read this text", "read the text", ...],
+    "whoIsThis": ["who is this", "who is that person", ...],
+    "stop": ["stop", "shut down", "quit"],
+}
+```
+
+Add or edit phrases per intent any time — no retraining, no external
+console, no re-download. Just add a string to the right list and re-run.
+
+After setup, press `v`, wait for "Listening for a command...", and say one
+of the trained phrases within 4 seconds — Vosk matches it and routes
+straight to the task, printing what it heard and which intent it matched
+for debugging.
+
+
 
 This is the actual local-compute test, so be ready for:
 
@@ -81,7 +129,7 @@ This is the actual local-compute test, so be ready for:
   constrained devices, including a Pi), but it trades away nuance for size.
 - **Expect several seconds per description on CPU** — this is the real,
   measured number your final architecture decision should be based on, not
-  a guess. The script prints `[Vision inference time: ...]` for every call —
+  a guess. The script prints `[Timing] ... total: ...` for every call —
   that's your actual latency budget on hardware this weak.
 - If it's too slow or the descriptions are too basic to be useful, change
   `VLM_MODEL_ID` to `"HuggingFaceTB/SmolVLM-500M-Instruct"` (still small,

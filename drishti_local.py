@@ -3,8 +3,10 @@ DRISHTI v2 - FULLY LOCAL prototype (no cloud APIs, no internet after setup)
 ============================================================================
 Everything runs on your machine:
 
-  Webcam frame --> SmolVLM-256M (local)   --> spoken description
-  Microphone   --> faster-whisper (local) --> voice command routing
+  Webcam frame --> SmolVLM-256M (local)  --> spoken description
+  Microphone   --> Vosk (local, grammar-constrained) --> intent recognition,
+                                                          routes directly to
+                                                          the matching task
   Text output  --> Piper TTS (local)      --> natural-sounding speech
   Face ID      --> YuNet + SFace (local)  --> "who is this" recognition
 
@@ -21,6 +23,8 @@ Setup:
     pip install -r requirements_local.txt
     python -m piper.download_voices en_US-lessac-medium   # one-time, ~60MB
     Also download the two face model files - see face_id.py's docstring.
+    Download vosk-model-small-en-us-0.15 from https://alphacephei.com/vosk/models,
+    unzip it, and place the unzipped folder in this project directory.
     python drishti_local.py
 
 Controls:
@@ -33,6 +37,7 @@ Controls:
 import os
 import sys
 import time
+import threading
 import tempfile
 import wave
 import cv2
@@ -41,12 +46,13 @@ import torch
 torch.set_num_threads(os.cpu_count())  # use all logical cores for CPU inference
 from PIL import Image
 from transformers import AutoProcessor, AutoModelForVision2Seq
-from faster_whisper import WhisperModel
+from vosk import Model as VoskModel, KaldiRecognizer
 from piper import PiperVoice
 import sounddevice as sd
 import numpy as np
-from scipy.io.wavfile import write as write_wav, read as read_wav
+from scipy.io.wavfile import read as read_wav
 import face_id
+import json as _json
 
 # ---------- Keypress backend (instant, no Enter) ----------
 # msvcrt is built into Python on Windows - no extra pip install needed.
@@ -90,8 +96,49 @@ else:
 VLM_MODEL_ID = "HuggingFaceTB/SmolVLM-256M-Instruct"   # smallest VLM; swap to
                                                          # "HuggingFaceTB/SmolVLM-500M-Instruct"
                                                          # for better quality if your laptop handles it
-WHISPER_MODEL_SIZE = "tiny.en"                          # smallest/fastest STT model
 DEVICE = "cpu"                                          # assume no GPU, matches Pi 5
+
+# Vosk: fully open-source (Apache 2.0), no account needed. Download the small
+# English model (~40MB) from https://alphacephei.com/vosk/models, unzip it,
+# and point this at the unzipped folder name.
+VOSK_MODEL_PATH = "vosk-model-small-en-us-0.15"
+
+# Fixed command phrases, grouped by the intent they trigger. Vosk is
+# constrained (via a JSON grammar) to only recognize these phrases - this is
+# what gives it Rhino-like reliability without needing an account/AccessKey.
+# Add more phrasings per intent any time; no retraining needed, Vosk just
+# matches against whichever phrase in the list is closest to what it heard.
+VOICE_COMMANDS = {
+    "describeScene": [
+        "describe the scene",
+        "what is in front of me",
+        "what do you see",
+        "describe my surroundings",
+    ],
+    "describeSceneLong": [
+        "give me a detailed description",
+        "describe the scene in detail",
+        "tell me more about my surroundings",
+        "long description",
+    ],
+    "readText": [
+        "read this text",
+        "read the text",
+        "what does this say",
+        "read this for me",
+    ],
+    "whoIsThis": [
+        "who is this",
+        "who is that person",
+        "who is in front of me",
+        "recognize this person",
+    ],
+    "stop": [
+        "stop",
+        "shut down",
+        "quit",
+    ],
+}
 
 # Piper voice: run this once before first use (downloads ~60MB to this folder):
 #   python -m piper.download_voices en_US-lessac-medium
@@ -100,7 +147,9 @@ PIPER_VOICE_PATH = "en_US-lessac-medium.onnx"
 # ---------- Lazy-loaded models (load once, reuse) ----------
 _vlm_processor = None
 _vlm_model = None
-_whisper_model = None
+_vosk_model = None
+_vosk_grammar_json = None
+_phrase_to_intent = None
 _piper_voice = None
 
 
@@ -122,12 +171,37 @@ def get_vlm():
     return _vlm_processor, _vlm_model
 
 
-def get_whisper():
-    global _whisper_model
-    if _whisper_model is None:
-        print("[Loading speech-to-text model...]")
-        _whisper_model = WhisperModel(WHISPER_MODEL_SIZE, device=DEVICE, compute_type="int8")
-    return _whisper_model
+def _build_vosk_grammar():
+    """Flattens VOICE_COMMANDS into the JSON grammar list Vosk expects, plus a
+    reverse lookup from exact phrase -> intent name for dispatch after
+    recognition."""
+    global _phrase_to_intent
+    phrases = []
+    _phrase_to_intent = {}
+    for intent, phrase_list in VOICE_COMMANDS.items():
+        for phrase in phrase_list:
+            phrases.append(phrase)
+            _phrase_to_intent[phrase] = intent
+    phrases.append("[unk]")  # lets Vosk reject audio that matches nothing well
+    return _json.dumps(phrases)
+
+
+def get_vosk():
+    global _vosk_model, _vosk_grammar_json
+    if _vosk_model is None:
+        if not os.path.exists(VOSK_MODEL_PATH):
+            raise FileNotFoundError(
+                f"Vosk model folder not found at '{VOSK_MODEL_PATH}'.\n"
+                f"Download vosk-model-small-en-us-0.15 (~40MB) from "
+                f"https://alphacephei.com/vosk/models, unzip it, and place "
+                f"the unzipped folder in this project directory."
+            )
+        print("[Loading Vosk speech recognition model...]")
+        _vosk_model = VoskModel(VOSK_MODEL_PATH)
+        _vosk_grammar_json = _build_vosk_grammar()
+    return _vosk_model, _vosk_grammar_json
+
+
 
 
 def get_piper():
@@ -181,21 +255,55 @@ def speak(text: str, _t0: float = None):
         sd.wait()
 
 
-# ---------- Persistent webcam (opened once, reused) ----------
+# ---------- Persistent webcam, drained continuously in the background ----------
+# VideoCapture buffers a few frames internally at the driver level. If you
+# only call read() once per action (as the old version did), that buffer
+# quietly fills with stale frames between key presses - so the frame you get
+# back is whatever was queued *before* the scene changed, not the current one.
+# This background thread keeps reading in a tight loop and always overwrites
+# a single "latest frame" slot, so the buffer never gets a chance to back up.
+class _CameraStream:
+    def __init__(self):
+        print("[Opening webcam - one-time, may take a moment...]")
+        t0 = time.time()
+        self.cam = cv2.VideoCapture(0, cv2.CAP_DSHOW) if os.name == "nt" else cv2.VideoCapture(0)
+        if not self.cam.isOpened():
+            raise RuntimeError("Could not access webcam. Check camera permissions/index.")
+        for _ in range(5):  # warm up the sensor
+            self.cam.read()
+        self._lock = threading.Lock()
+        self._latest_frame = None
+        self._running = True
+        self._thread = threading.Thread(target=self._reader_loop, daemon=True)
+        self._thread.start()
+        while self._latest_frame is None:  # wait for the first real frame
+            time.sleep(0.01)
+        print(f"[Webcam ready in {time.time() - t0:.2f}s]")
+
+    def _reader_loop(self):
+        while self._running:
+            ok, frame = self.cam.read()
+            if ok:
+                with self._lock:
+                    self._latest_frame = frame
+
+    def get_latest_frame(self):
+        with self._lock:
+            return None if self._latest_frame is None else self._latest_frame.copy()
+
+    def release(self):
+        self._running = False
+        self._thread.join(timeout=1)
+        self.cam.release()
+
+
 _camera = None
 
 
 def get_camera():
     global _camera
     if _camera is None:
-        print("[Opening webcam - one-time, may take a moment...]")
-        t0 = time.time()
-        _camera = cv2.VideoCapture(0, cv2.CAP_DSHOW) if os.name == "nt" else cv2.VideoCapture(0)
-        if not _camera.isOpened():
-            raise RuntimeError("Could not access webcam. Check camera permissions/index.")
-        for _ in range(5):  # warm up the sensor once, not on every capture
-            _camera.read()
-        print(f"[Webcam ready in {time.time() - t0:.2f}s]")
+        _camera = _CameraStream()
     return _camera
 
 
@@ -203,13 +311,13 @@ def get_camera():
 def capture_frame(save_path="frame.jpg"):
     t0 = time.time()
     cam = get_camera()
-    ok, frame = cam.read()
+    frame = cam.get_latest_frame()  # instant - just returns whatever the background thread last wrote
     t1 = time.time()
-    if not ok:
-        raise RuntimeError("Failed to capture frame.")
+    if frame is None:
+        raise RuntimeError("No frame available yet.")
     cv2.imwrite(save_path, frame)
     t2 = time.time()
-    print(f"[Timing] camera grab: {t1 - t0:.2f}s | jpg write: {t2 - t1:.2f}s")
+    print(f"[Timing] camera grab: {t1 - t0:.3f}s | jpg write: {t2 - t1:.2f}s")
     return save_path
 
 
@@ -262,21 +370,28 @@ def describe_scene(image_path: str, mode: str = "describe"):
     return text
 
 
-# ---------- Local speech-to-text ----------
-def record_and_transcribe(seconds=4, samplerate=16000):
+# ---------- Local speech-to-intent (Vosk, grammar-constrained) ----------
+def listen_for_intent(seconds=4, samplerate=16000):
+    """Records a short clip, constrains Vosk to only match VOICE_COMMANDS
+    phrases, and returns the matched intent name (or None if nothing in the
+    grammar matched closely enough)."""
+    model, grammar_json = get_vosk()
+    recognizer = KaldiRecognizer(model, samplerate, grammar_json)
+
     print(f"[Listening for {seconds}s... speak your command now]")
     audio = sd.rec(int(seconds * samplerate), samplerate=samplerate, channels=1, dtype="int16")
     sd.wait()
-    wav_path = os.path.join(tempfile.gettempdir(), "drishti_command.wav")
-    write_wav(wav_path, samplerate, audio)
 
-    model = get_whisper()
     start = time.time()
-    segments, _ = model.transcribe(wav_path, language="en")
-    text = " ".join(s.text for s in segments).strip().lower()
+    # Vosk wants raw PCM bytes fed in chunks; feed the whole clip at once.
+    recognizer.AcceptWaveform(audio.tobytes())
+    result = _json.loads(recognizer.FinalResult())
+    heard_text = result.get("text", "").strip()
     elapsed = time.time() - start
-    print(f"[STT inference time: {elapsed:.2f}s]  Heard: \"{text}\"")
-    return text
+
+    intent = _phrase_to_intent.get(heard_text)
+    print(f"[Vosk intent time: {elapsed:.2f}s]  Heard: \"{heard_text}\"  Intent: {intent}")
+    return intent
 
 
 # ---------- Action dispatch ----------
@@ -286,6 +401,8 @@ def handle_key(choice: str) -> bool:
 
     if choice == "q":
         speak("Shutting down.")
+        if _camera is not None:
+            _camera.release()
         return False
 
     elif choice == "d":
@@ -324,19 +441,24 @@ def handle_key(choice: str) -> bool:
         speak(result, _t0=key_pressed_at)
 
     elif choice == "v":
-        command = record_and_transcribe()
-        if "read" in command or "text" in command:
+        intent = listen_for_intent()
+        if intent == "readText":
             img = capture_frame()
             speak(describe_scene(img, mode="read"), _t0=key_pressed_at)
-        elif "who" in command or "person" in command or "recognize" in command:
+        elif intent == "whoIsThis":
             img = capture_frame()
             speak(face_id.recognize_faces(img), _t0=key_pressed_at)
-        elif "detail" in command or "long" in command:
+        elif intent == "describeSceneLong":
             img = capture_frame()
             speak(describe_scene(img, mode="long"), _t0=key_pressed_at)
-        elif "describe" in command or "around" in command or "surrounding" in command:
+        elif intent == "describeScene":
             img = capture_frame()
             speak(describe_scene(img, mode="describe"), _t0=key_pressed_at)
+        elif intent == "stop":
+            speak("Shutting down.")
+            if _camera is not None:
+                _camera.release()
+            return False
         else:
             speak("Sorry, I didn't understand that command.")
 
@@ -347,7 +469,7 @@ def handle_key(choice: str) -> bool:
 def main():
     print("Loading models (first run downloads weights - needs internet once)...")
     get_vlm()
-    get_whisper()
+    get_vosk()
     get_piper()
     get_camera()  # open the webcam once now, not on the first keypress
     speak("Drishti local prototype ready.")
