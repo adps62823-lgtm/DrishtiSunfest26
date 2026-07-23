@@ -1,0 +1,9 @@
+opencv-python-headless
+google-generativeai
+edge-tts
+sounddevice
+SpeechRecognition
+numpy
+gpiozero
+python-dotenv
+Pillow

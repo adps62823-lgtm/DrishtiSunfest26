@@ -1,0 +1,15 @@
+[Unit]
+Description=Drishti assistive vision
+After=network-online.target sound.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=pi
+WorkingDirectory=/home/pi/drishti
+ExecStart=/home/pi/drishti/venv/bin/python3 /home/pi/drishti/drishti.py
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
