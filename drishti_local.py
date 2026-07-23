@@ -38,12 +38,17 @@ import os
 import sys
 import time
 import threading
+import contextlib
 import tempfile
 import wave
 import cv2
 import torch
 
-torch.set_num_threads(os.cpu_count())  # use all logical cores for CPU inference
+torch.set_num_threads(max(1, os.cpu_count() - 1))  # leave 1 core free for the
+                                                     # camera reader thread - using
+                                                     # every core here can starve it
+                                                     # during inference, causing it to
+                                                     # serve a stale cached frame
 from PIL import Image
 from transformers import AutoProcessor, AutoModelForVision2Seq
 from vosk import Model as VoskModel, KaldiRecognizer
@@ -157,16 +162,30 @@ def get_vlm():
     global _vlm_processor, _vlm_model
     if _vlm_model is None:
         print("[Loading vision model - one-time load, ~10-30s on CPU...]")
-        # Single patch, no splitting - cuts vision encoder work substantially
-        # vs. multi-patch settings. Trade-off: slightly worse on small text/detail.
-        _vlm_processor = AutoProcessor.from_pretrained(
-            VLM_MODEL_ID,
-            size={"longest_edge": 512},
-            max_image_size={"longest_edge": 512},
-        )
-        _vlm_model = AutoModelForVision2Seq.from_pretrained(
-            VLM_MODEL_ID, torch_dtype=torch.float32
-        ).to(DEVICE)
+        # Try the local cache first (no network call at all - this is what
+        # fixes "needs internet on startup" once the model is downloaded).
+        # Only reach for the network if it turns out nothing is cached yet,
+        # i.e. this is genuinely the first run.
+        try:
+            _vlm_processor = AutoProcessor.from_pretrained(
+                VLM_MODEL_ID,
+                size={"longest_edge": 512},
+                max_image_size={"longest_edge": 512},
+                local_files_only=True,
+            )
+            _vlm_model = AutoModelForVision2Seq.from_pretrained(
+                VLM_MODEL_ID, torch_dtype=torch.float32, local_files_only=True
+            ).to(DEVICE)
+        except OSError:
+            print("[Model not cached yet - downloading now, needs internet this one time...]")
+            _vlm_processor = AutoProcessor.from_pretrained(
+                VLM_MODEL_ID,
+                size={"longest_edge": 512},
+                max_image_size={"longest_edge": 512},
+            )
+            _vlm_model = AutoModelForVision2Seq.from_pretrained(
+                VLM_MODEL_ID, torch_dtype=torch.float32
+            ).to(DEVICE)
         _vlm_model.eval()
     return _vlm_processor, _vlm_model
 
@@ -273,6 +292,7 @@ class _CameraStream:
             self.cam.read()
         self._lock = threading.Lock()
         self._latest_frame = None
+        self._latest_frame_time = None
         self._running = True
         self._thread = threading.Thread(target=self._reader_loop, daemon=True)
         self._thread.start()
@@ -286,10 +306,19 @@ class _CameraStream:
             if ok:
                 with self._lock:
                     self._latest_frame = frame
+                    self._latest_frame_time = time.time()
 
     def get_latest_frame(self):
+        """Returns (frame, age_seconds). age_seconds tells you how long ago
+        the background thread actually captured this frame - if it's more
+        than a fraction of a second, the reader thread got starved (e.g. by
+        heavy CPU use elsewhere) and this frame may not reflect the current
+        scene."""
         with self._lock:
-            return None if self._latest_frame is None else self._latest_frame.copy()
+            if self._latest_frame is None:
+                return None, None
+            age = time.time() - self._latest_frame_time
+            return self._latest_frame.copy(), age
 
     def release(self):
         self._running = False
@@ -307,18 +336,55 @@ def get_camera():
     return _camera
 
 
-# ---------- Capture a frame from the webcam ----------
-def capture_frame(save_path="frame.jpg"):
+# Set to False once you've confirmed captures are correct, to skip the extra
+# disk write. While debugging "wrong description" issues, keep this True -
+# it saves a permanent copy of exactly what was captured, so you can open it
+# and visually confirm what the model actually saw.
+DEBUG_SAVE_LAST_FRAME = True
+DEBUG_FRAME_PATH = "debug_last_frame.jpg"
+
+
+# ---------- Capture a frame from the webcam (auto-cleaned temp file) ----------
+@contextlib.contextmanager
+def captured_frame():
+    """Grabs the latest frame, writes it to a uniquely-named temp file (same
+    approach speak() uses for Piper's temp audio), yields the path, and
+    deletes the file afterward no matter what happens in between - success,
+    a VLM error, whatever. No more reusing/overwriting a single frame.jpg on
+    disk, so there's no risk of one capture reading a half-written file left
+    over from a previous one."""
     t0 = time.time()
     cam = get_camera()
-    frame = cam.get_latest_frame()  # instant - just returns whatever the background thread last wrote
+    frame, age = cam.get_latest_frame()  # instant - just returns whatever the background thread last wrote
     t1 = time.time()
     if frame is None:
         raise RuntimeError("No frame available yet.")
-    cv2.imwrite(save_path, frame)
+    if age is not None and age > 0.5:
+        print(f"[WARNING] Captured frame is {age:.2f}s old - camera reader thread may be "
+              f"starved (e.g. by heavy CPU use during the previous action). This frame "
+              f"may not reflect the current scene.")
+
+    if DEBUG_SAVE_LAST_FRAME:
+        # Permanent, always-overwritten copy - NOT cleaned up - so you can
+        # open debug_last_frame.jpg after any action and see exactly what
+        # was captured, to check it matches your actual room/scene.
+        cv2.imwrite(DEBUG_FRAME_PATH, frame)
+
+    fd, path = tempfile.mkstemp(suffix=".jpg", prefix="drishti_frame_")
+    os.close(fd)
+    cv2.imwrite(path, frame)
     t2 = time.time()
     print(f"[Timing] camera grab: {t1 - t0:.3f}s | jpg write: {t2 - t1:.2f}s")
-    return save_path
+    if DEBUG_SAVE_LAST_FRAME:
+        print(f"[Debug] last frame saved to {DEBUG_FRAME_PATH} - open it to check what was captured")
+
+    try:
+        yield path
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass  # already gone or never fully created - safe to ignore
 
 
 # ---------- Local vision description ----------
@@ -406,16 +472,16 @@ def handle_key(choice: str) -> bool:
         return False
 
     elif choice == "d":
-        img = capture_frame()
-        speak(describe_scene(img, mode="describe"), _t0=key_pressed_at)
+        with captured_frame() as img:
+            speak(describe_scene(img, mode="describe"), _t0=key_pressed_at)
 
     elif choice == "l":
-        img = capture_frame()
-        speak(describe_scene(img, mode="long"), _t0=key_pressed_at)
+        with captured_frame() as img:
+            speak(describe_scene(img, mode="long"), _t0=key_pressed_at)
 
     elif choice == "r":
-        img = capture_frame()
-        speak(describe_scene(img, mode="read"), _t0=key_pressed_at)
+        with captured_frame() as img:
+            speak(describe_scene(img, mode="read"), _t0=key_pressed_at)
 
     elif choice == "e":
         # Drops out of instant-keypress mode just for this one line - get_key()
@@ -427,33 +493,33 @@ def handle_key(choice: str) -> bool:
             print("No name entered, cancelled.")
             return True
         speak(f"Look at the camera. Enrolling {name}.")
-        img = capture_frame()
-        t0 = time.time()
-        ok = face_id.enroll_face(img, name)
-        print(f"[Timing] face enrollment: {time.time() - t0:.2f}s")
+        with captured_frame() as img:
+            t0 = time.time()
+            ok = face_id.enroll_face(img, name)
+            print(f"[Timing] face enrollment: {time.time() - t0:.2f}s")
         speak(f"{name} enrolled." if ok else "I couldn't find a clear face, try again.", _t0=key_pressed_at)
 
     elif choice == "w":
-        img = capture_frame()
-        t0 = time.time()
-        result = face_id.recognize_faces(img)
-        print(f"[Timing] face recognition: {time.time() - t0:.2f}s")
+        with captured_frame() as img:
+            t0 = time.time()
+            result = face_id.recognize_faces(img)
+            print(f"[Timing] face recognition: {time.time() - t0:.2f}s")
         speak(result, _t0=key_pressed_at)
 
     elif choice == "v":
         intent = listen_for_intent()
         if intent == "readText":
-            img = capture_frame()
-            speak(describe_scene(img, mode="read"), _t0=key_pressed_at)
+            with captured_frame() as img:
+                speak(describe_scene(img, mode="read"), _t0=key_pressed_at)
         elif intent == "whoIsThis":
-            img = capture_frame()
-            speak(face_id.recognize_faces(img), _t0=key_pressed_at)
+            with captured_frame() as img:
+                speak(face_id.recognize_faces(img), _t0=key_pressed_at)
         elif intent == "describeSceneLong":
-            img = capture_frame()
-            speak(describe_scene(img, mode="long"), _t0=key_pressed_at)
+            with captured_frame() as img:
+                speak(describe_scene(img, mode="long"), _t0=key_pressed_at)
         elif intent == "describeScene":
-            img = capture_frame()
-            speak(describe_scene(img, mode="describe"), _t0=key_pressed_at)
+            with captured_frame() as img:
+                speak(describe_scene(img, mode="describe"), _t0=key_pressed_at)
         elif intent == "stop":
             speak("Shutting down.")
             if _camera is not None:
